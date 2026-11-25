@@ -1,0 +1,11 @@
+# Kaggle / Colab images already ship torch + torchvision; install only what is missing.
+torch
+torchvision
+numpy
+scipy
+pillow
+tensorboard
+moviepy
+# only needed by download_movi.py / download_movi_with_masks.py
+tensorflow
+tensorflow-datasets

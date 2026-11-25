@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+data/
+eval_data/
+logs/
+*.pt
+*.tar
+*.zip
