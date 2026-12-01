@@ -113,12 +113,105 @@ as the assignment allows.
 * **Checks on the evaluation.** Feeding the ground-truth masks to `evaluate_ari` as if they were predictions gives
   100.0 on 90 evaluation videos.
 
+## Phase 2: Task 2.a - STEVE on DAVIS 2017 (64x64)
+
+STEVE (authors' model code) trained and tested on DAVIS 2017, 64x64 input, with FG-ARI and mBO on the test videos.
+
+### Test setup
+
+The 90 videos of the unsupervised 480p train/validation set are split at random by video (seed 0, list in
+`split.json` written by `prepare_davis.py`):
+
+| Part | Videos | Frames | Use |
+|---|---|---|---|
+| train | 64 | 4,410 | training (all overlapping 3-frame clips: 4,282) |
+| val | 8 | 600 | validation loss, selection of the best checkpoint |
+| test | 18 | 1,198 | FG-ARI and mBO |
+
+Test videos: blackswan, breakdance, breakdance-flare, car-turn, color-run, dog-agility, dogs-jump, drift-turn,
+flamingo, judo, kite-surf, koala, mallard-fly, miami-surf, parkour, rallye, soccerball, walking.
+
+Evaluation: non-overlapping 6-frame clips (193 clips), pixels assigned to their arg-max slot, scores computed per clip
+over the whole clip and averaged. FG-ARI uses the authors' `ari.py` on the foreground pixels; mBO is the mean over
+ground-truth objects of the best IoU with a slot mask. Both are multiplied by 100. The evaluation was repeated 5 times
+with different random slot initialisations.
+
+### Results (test videos)
+
+| Dataset | Input | Checkpoint | FG-ARI (x100) | mBO (x100) |
+|---|---|---|---|---|
+| DAVIS 2017 | 64x64 | best validation loss (step 8,000 of 40,000) | **6.83** | **25.79** |
+
+Std over the 5 evaluations: 0.08 (FG-ARI), 0.17 (mBO). Std over the 18 test videos: 13.19 (FG-ARI), 9.40 (mBO).
+
+### Sample segmentations
+
+![DAVIS test samples](results/davis_test_samples.png)
+
+Columns: clips from 8 test videos (blackswan, breakdance-flare, dog-agility, drift-turn, kite-surf, mallard-fly,
+rallye, walking). Rows: input frame, ground-truth objects, STEVE slots (colours arbitrary).
+
+### Notes on the result
+
+* The slots mostly split the scene into large regions of similar colour and texture (water, grass, road). The objects
+  are separated only partly: in most clips an object is merged with part of the background or cut across several
+  slots, and small objects are not separated cleanly.
+* FG-ARI is low because it penalises an object that is split across several slots or merged with the background,
+  which is what happens in most clips; mBO only takes the best-matching slot of each object, so it is higher (25.79).
+  The likely reasons are the small training set (64 videos, 4,410 frames), the low 64x64 resolution and the
+  real-world content (camera motion, varied scenes), which is harder than the synthetic MOVi-A of Phase 1 (FG-ARI 48.6).
+* The scores vary a lot between videos (std over videos larger than the FG-ARI itself); with 18 test videos the result
+  depends on which videos are in the test set.
+* The validation loss was lowest at step 8,000 (777.0) and rose to about 920 by step 40,000 while the training loss
+  kept falling (about 860 to 370), so the model overfits the 64 training videos. The checkpoint from step 8,000 is
+  the one evaluated. The FG-ARI on the 8 validation videos was about 11-14 throughout the run.
+
+### Training configuration
+
+| | Value |
+|---|---|
+| Model | 64x64 setting of the paper: 4 decoder blocks, 32 CNN channels, slot size 192, 15 slots, 2 slot-attention iterations |
+| Batch size / episode length | 24 / 3 frames |
+| Learning rates (dVAE / encoder / decoder) | 3e-4 / 1e-4 / 3e-4, gradient-norm clip 0.05 |
+| Steps | 40,000 (paper: 200k) |
+| LR warm-up / half-life | 6,000 / 50,000 steps (paper: 30,000 / 250,000) |
+| Gumbel temperature | 1.0 to 0.1 over 6,000 steps (paper: 30,000) |
+| Validation | every 2,000 steps on the 8 validation videos |
+| Seed | 0 |
+| Hardware / time | Kaggle, 2x Tesla T4, about 0.4 s per step |
+
+The run is `kaggle_notebooks/Phase2a.ipynb`.
+
+### How to run
+
+```bash
+pip install -r requirements.txt
+# DAVIS-2017-Unsupervised-trainval-480p.zip extracted to DAVIS/
+python prepare_davis.py --root DAVIS --out data/davis64
+python train_davis.py --max_steps 40000 --out_dir runs/steve_davis64
+python eval_davis.py --checkpoint runs/steve_davis64/best_model.pt --split test --repeats 5
+```
+
+`eval_davis.py` prints FG-ARI and mBO and writes `results_test.json` (with per-video scores) and `samples_test.png`
+next to the checkpoint.
+
+### Phase 2 files
+
+| File | Purpose |
+|---|---|
+| `prepare_davis.py` | 64x64 data and the random video split |
+| `davis_data.py`, `davis_metrics.py` | clip dataset; FG-ARI and mBO |
+| `train_davis.py` | training (step-based version of the authors' `train.py`, with checkpoint resume) |
+| `eval_davis.py` | test evaluation and sample images |
+| `kaggle_notebooks/Phase2a.ipynb` | Kaggle notebook of the reported run |
+| `results/davis_test_samples.png` | sample segmentations |
+
 ## Provenance
 
 The code is copied unmodified from <https://github.com/singhgautam/steve> (MIT licence, see `LICENSE`):
 `steve.py`, `dvae.py`, `transformer.py`, `utils.py`, `train.py`, `download_movi.py` from `master`
 (commit `b8de3e6`); `ari.py`, `eval_fgari_video.py`, `download_movi_with_masks.py`, `data.py` from the `evaluate`
-branch (commit `0ed1254`). `visualize_masks.py` is new.
+branch (commit `0ed1254`). `visualize_masks.py` and the Phase 2 files listed above are new.
 
 ```
 @inproceedings{singh2022simple,
