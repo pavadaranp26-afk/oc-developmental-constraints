@@ -21,6 +21,7 @@ from torch.utils.data import DataLoader
 from steve import STEVE
 from davis_data import DavisClips
 from davis_metrics import clip_scores
+from visual_diet import Diet
 
 parser = argparse.ArgumentParser()
 parser.add_argument('--checkpoint', required=True, help='state dict (best_model.pt / last_model.pt)')
@@ -32,6 +33,9 @@ parser.add_argument('--repeats', type=int, default=5)
 parser.add_argument('--seed', type=int, default=0)
 parser.add_argument('--num_samples', type=int, default=8, help='sample clips (from different videos) to draw')
 parser.add_argument('--out_dir', default=None, help='default: folder of the checkpoint')
+parser.add_argument('--blur_sigma', type=float, default=0.0, help='test videos are blurred with this Gaussian sigma (pixels)')
+parser.add_argument('--greyscale', action='store_true', help='test videos are converted to greyscale')
+parser.add_argument('--tag', default='', help='suffix of the output files, e.g. _blur')
 
 # model arguments: the paper's 64x64 setting, same as train_davis.py
 parser.add_argument('--image_size', type=int, default=64)
@@ -52,6 +56,8 @@ parser.add_argument('--dropout', type=int, default=0.1)
 args = parser.parse_args()
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+diet = Diet(args.blur_sigma, args.greyscale)
+print('test videos:', diet)
 out_dir = args.out_dir or os.path.dirname(os.path.abspath(args.checkpoint))
 os.makedirs(out_dir, exist_ok=True)
 
@@ -71,7 +77,7 @@ with torch.no_grad():
         torch.manual_seed(args.seed + r)
         scores, i = [], 0
         for video, gt in loader:
-            _, _, attn = model.encode(video.to(device))   # B, T, K, 1, H, W
+            _, _, attn = model.encode(diet(video.to(device)))   # B, T, K, 1, H, W
             pred = attn[:, :, :, 0].cpu().numpy()
             for b in range(len(video)):
                 s = clip_scores(gt[b].numpy(), pred[b])
@@ -87,7 +93,7 @@ per_repeat = np.asarray(per_repeat)
 per_video = {str(n): (100 * np.mean(v, axis=0)).tolist() for n, v in zip(dataset.seq_names, video_scores) if v}
 pv = np.asarray(list(per_video.values()))
 result = {
-    'checkpoint': args.checkpoint, 'split': args.split, 'ep_len': args.ep_len, 'repeats': args.repeats,
+    'checkpoint': args.checkpoint, 'split': args.split, 'test_videos': str(diet), 'ep_len': args.ep_len, 'repeats': args.repeats,
     'num_videos': len(per_video), 'num_clips': len(scores),
     'fg_ari_mean': float(per_repeat[:, 0].mean()), 'fg_ari_std_over_repeats': float(per_repeat[:, 0].std()),
     'mbo_mean': float(per_repeat[:, 1].mean()), 'mbo_std_over_repeats': float(per_repeat[:, 1].std()),
@@ -99,7 +105,7 @@ print(f'\n{args.split}: FG-ARI = {result["fg_ari_mean"]:.2f} +- {result["fg_ari_
       f'{result["fg_ari_std_over_videos"]:.2f} (std over videos)')
 print(f'{args.split}: mBO    = {result["mbo_mean"]:.2f} +- {result["mbo_std_over_repeats"]:.2f} (std over repeats), '
       f'{result["mbo_std_over_videos"]:.2f} (std over videos)')
-with open(os.path.join(out_dir, f'results_{args.split}.json'), 'w') as f:
+with open(os.path.join(out_dir, f'results_{args.split}{args.tag}.json'), 'w') as f:
     json.dump(result, f, indent=1)
 
 # ---------------------------------------------------------------- sample segmentations
@@ -108,7 +114,7 @@ with open(os.path.join(out_dir, f'results_{args.split}.json'), 'w') as f:
 vids = np.unique(clip_seq)
 vids = vids[np.linspace(0, len(vids) - 1, min(args.num_samples, len(vids))).round().astype(int)]
 sel = [int(np.where(clip_seq == v)[0][len(np.where(clip_seq == v)[0]) // 2]) for v in vids]
-video = torch.stack([dataset[i][0] for i in sel])
+video = diet(torch.stack([dataset[i][0] for i in sel]).to(device)).cpu()   # the frames the model sees
 gt = torch.stack([dataset[i][1] for i in sel])
 torch.manual_seed(args.seed)
 with torch.no_grad():
@@ -129,6 +135,6 @@ def colorize(ids):
 
 
 rows = torch.cat([up(video[:, 0]), up(colorize(gt[:, 0])), up(colorize(pred[:, 0] + 1))])
-path = os.path.join(out_dir, f'samples_{args.split}.png')
+path = os.path.join(out_dir, f'samples_{args.split}{args.tag}.png')
 vutils.save_image(rows, path, nrow=len(sel), padding=2, pad_value=0.8)
 print('saved', path, '(rows: input / ground truth / STEVE slots; videos:', ', '.join(str(dataset.seq_names[v]) for v in vids) + ')')

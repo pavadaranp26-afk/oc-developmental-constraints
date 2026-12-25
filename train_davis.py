@@ -29,6 +29,7 @@ from utils import cosine_anneal, linear_warmup
 
 from davis_data import DavisClips
 from davis_metrics import clip_scores
+from visual_diet import Diet
 
 parser = argparse.ArgumentParser()
 
@@ -70,6 +71,13 @@ parser.add_argument('--tau_start', type=float, default=1.0)
 parser.add_argument('--tau_final', type=float, default=0.1)
 parser.add_argument('--tau_steps', type=int, default=6000)
 
+parser.add_argument('--blur_sigma', type=float, default=0.0, help='Gaussian blur (sigma in pixels of the 64x64 frame) of all videos')
+parser.add_argument('--greyscale', action='store_true', help='greyscale videos')
+parser.add_argument('--curriculum_steps', type=int, default=0,
+                    help='>0: finetuning curriculum, blur (and greyscale) are removed linearly over this many steps')
+parser.add_argument('--init_checkpoint', default=None,
+                    help='state dict to start from (finetuning); the step counter and the optimiser start fresh')
+
 parser.add_argument('--hard', action='store_true')
 parser.add_argument('--no_dp', action='store_true', help='do not wrap the model in DataParallel')
 
@@ -82,6 +90,8 @@ parser.add_argument('--resume', default=None, help='checkpoint to resume from (d
 args = parser.parse_args()
 
 device = torch.device('cuda' if torch.cuda.is_available() else 'cpu')
+diet = Diet(args.blur_sigma, args.greyscale, args.curriculum_steps)
+print('visual diet:', diet)
 use_dp = (device.type == 'cuda') and torch.cuda.device_count() > 1 and not args.no_dp
 
 os.makedirs(args.out_dir, exist_ok=True)
@@ -129,6 +139,9 @@ if os.path.isfile(ckpt_path):
     optimizer.load_state_dict(ckpt['optimizer'])
     step, best_val_loss, best_step = ckpt['step'], ckpt['best_val_loss'], ckpt['best_step']
     print(f'resumed from {ckpt_path} at step {step} (best val loss {best_val_loss:.4f} @ {best_step})')
+elif args.init_checkpoint:
+    model.load_state_dict(torch.load(args.init_checkpoint, map_location='cpu'))
+    print(f'initialised from {args.init_checkpoint}')
 
 net = DP(model) if use_dp else model
 
@@ -150,7 +163,7 @@ def validate(tau):
     net.eval()
     ce_sum = mse_sum = n = 0.
     for video in val_loader:
-        video = video.to(device)
+        video = diet(video.to(device), step)
         _, cross_entropy, mse, _ = net(video, tau, args.hard)
         ce_sum += cross_entropy.mean().item() * len(video)
         mse_sum += mse.mean().item() * len(video)
@@ -159,13 +172,14 @@ def validate(tau):
     aris = []
     sample = None
     for video, gt in val_eval_loader:
-        _, _, attn = model.encode(video.to(device))              # attn: B, T, K, 1, H, W
+        video = diet(video.to(device), step)
+        _, _, attn = model.encode(video)                         # attn: B, T, K, 1, H, W
         for b in range(len(video)):
             s = clip_scores(gt[b].numpy(), attn[b, :, :, 0].cpu().numpy())
             if s is not None:
                 aris.append(s[0])
         if sample is None:
-            sample = (video[:4], attn[:4].cpu())
+            sample = (video[:4].cpu(), attn[:4].cpu())
     net.train()
     return ce_sum / n, mse_sum / n, 100 * float(np.mean(aris)), sample
 
@@ -187,7 +201,7 @@ net.train()
 t0 = time.time()
 
 while step < args.max_steps:
-    video = next(batches).to(device)
+    video = diet(next(batches).to(device), step)
 
     tau = cosine_anneal(step, args.tau_start, args.tau_final, 0, args.tau_steps)
     lr_warmup = linear_warmup(step, 0., 1.0, 0., args.lr_warmup_steps)
@@ -223,7 +237,9 @@ while step < args.max_steps:
         writer.add_scalar('VAL/cross_entropy', val_ce, step)
         writer.add_scalar('VAL/FG-ARI', val_fgari, step)
         log_sample(sample, 'VAL/attention')
-        if val_loss < best_val_loss:  # model selection uses the label-free loss only, never the masks
+        # model selection uses the label-free loss only, never the masks; not in a curriculum, where the input
+        # changes during training and the final (sharp, colour) model is the one that is used
+        if args.curriculum_steps == 0 and val_loss < best_val_loss:
             best_val_loss, best_step = val_loss, step
             save_atomic(model.state_dict(), os.path.join(args.out_dir, 'best_model.pt'))
             print(f'    new best model (val loss {best_val_loss:.4f})', flush=True)
